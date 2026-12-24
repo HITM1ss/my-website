@@ -1,0 +1,220 @@
+<shader-animation id="banner-images-container" aria-hidden="true">
+	<canvas></canvas>
+</shader-animation>
+
+<style>
+	shader-animation {
+		display: block;
+		position: relative;
+		width: 100%;
+		height: 100%;
+		background: #000;
+		overflow: hidden;
+		pointer-events: none;
+	}
+
+	canvas {
+		display: block;
+		width: 100%;
+		height: 100%;
+	}
+
+	:global(.wallpaper-overlay) canvas {
+		filter: blur(var(--overlay-blur, 0px));
+	}
+</style>
+
+<script>
+	const vertexShader = `
+		attribute vec3 position;
+		void main() {
+			gl_Position = vec4(position, 1.0);
+		}
+	`;
+
+	// 保留用户提供的 GLSL 动画；原生 WebGL 替代 React/Three.js 包装层。
+	const fragmentShader = `
+		#define TWO_PI 6.2831853072
+		#define PI 3.14159265359
+
+		#ifdef GL_FRAGMENT_PRECISION_HIGH
+		precision highp float;
+		#else
+		precision mediump float;
+		#endif
+		uniform vec2 resolution;
+		uniform float time;
+
+		void main(void) {
+			vec2 uv = (gl_FragCoord.xy * 2.0 - resolution.xy) / min(resolution.x, resolution.y);
+			float t = time*0.05;
+			float lineWidth = 0.002;
+
+			vec3 color = vec3(0.0);
+			for(int j = 0; j < 3; j++){
+				for(int i=0; i < 5; i++){
+					color[j] += lineWidth*float(i*i) / max(abs(fract(t - 0.01*float(j)+float(i)*0.01)*5.0 - length(uv) + mod(uv.x+uv.y, 0.2)), 0.00001);
+				}
+			}
+			gl_FragColor = vec4(color[0],color[1],color[2],1.0);
+		}
+	`;
+
+	function createShader(gl: WebGLRenderingContext, type: number, source: string) {
+		const shader = gl.createShader(type);
+		if (!shader) return null;
+		gl.shaderSource(shader, source);
+		gl.compileShader(shader);
+		if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+			console.warn("Wallpaper shader:", gl.getShaderInfoLog(shader));
+			gl.deleteShader(shader);
+			return null;
+		}
+		return shader;
+	}
+
+	class ShaderAnimation extends HTMLElement {
+		private cleanup?: () => void;
+
+		connectedCallback() {
+			if (this.cleanup) return;
+			const canvas = this.querySelector("canvas");
+			if (!canvas) return;
+
+			const gl = canvas.getContext("webgl", { alpha: false, antialias: false });
+			if (!gl) return; // 不支持 WebGL 时保留纯黑背景。
+
+			let frame = 0;
+			let previous = 0;
+			let time = 1;
+			let visible = false;
+			let program: WebGLProgram | null = null;
+			let buffer: WebGLBuffer | null = null;
+			let resolution: WebGLUniformLocation | null = null;
+			let timeUniform: WebGLUniformLocation | null = null;
+			const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+			const initialize = () => {
+				const vertex = createShader(gl, gl.VERTEX_SHADER, vertexShader);
+				const fragment = createShader(gl, gl.FRAGMENT_SHADER, fragmentShader);
+				program = gl.createProgram();
+				buffer = gl.createBuffer();
+				if (!vertex || !fragment || !program || !buffer) {
+					if (vertex) gl.deleteShader(vertex);
+					if (fragment) gl.deleteShader(fragment);
+					if (program) gl.deleteProgram(program);
+					if (buffer) gl.deleteBuffer(buffer);
+					program = null;
+					buffer = null;
+					return;
+				}
+				gl.attachShader(program, vertex);
+				gl.attachShader(program, fragment);
+				gl.linkProgram(program);
+				gl.deleteShader(vertex);
+				gl.deleteShader(fragment);
+				if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+					console.warn("Wallpaper shader:", gl.getProgramInfoLog(program));
+					gl.deleteProgram(program);
+					gl.deleteBuffer(buffer);
+					program = null;
+					buffer = null;
+					return;
+				}
+				gl.useProgram(program);
+				gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+				// 一个覆盖整个画布的三角形，等价于示例中的 2×2 平面。
+				gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), gl.STATIC_DRAW);
+				const position = gl.getAttribLocation(program, "position");
+				gl.enableVertexAttribArray(position);
+				gl.vertexAttribPointer(position, 3, gl.FLOAT, false, 0, 0);
+				resolution = gl.getUniformLocation(program, "resolution");
+				timeUniform = gl.getUniformLocation(program, "time");
+			};
+
+			const draw = () => {
+				if (!program || gl.isContextLost()) return;
+				const width = this.clientWidth;
+				const height = this.clientHeight;
+				if (!width || !height) return;
+				// 限制像素量以降低移动端 GPU 发热，分辨率变化不改变图案比例。
+				const ratio = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(2_500_000 / (width * height)));
+				const w = Math.max(1, Math.round(width * ratio));
+				const h = Math.max(1, Math.round(height * ratio));
+				if (canvas.width !== w || canvas.height !== h) {
+					canvas.width = w;
+					canvas.height = h;
+				}
+				gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+				gl.uniform2f(resolution, gl.drawingBufferWidth, gl.drawingBufferHeight);
+				gl.uniform1f(timeUniform, time);
+				gl.drawArrays(gl.TRIANGLES, 0, 3);
+			};
+
+			const stop = () => {
+				cancelAnimationFrame(frame);
+				frame = 0;
+				previous = 0;
+			};
+			const animate = (now: number) => {
+				frame = 0;
+				if (!visible || document.hidden || reducedMotion.matches || gl.isContextLost() || !program) return;
+				// 示例每帧 +0.05，按 60Hz 换算为每秒 +3，避免刷新率改变速度。
+				if (previous) time = (time + Math.min((now - previous) / 1000, 0.1) * 3) % 20;
+				previous = now;
+				draw();
+				frame = requestAnimationFrame(animate);
+			};
+			const update = () => {
+				stop();
+				if (!visible || document.hidden || !program || gl.isContextLost()) return;
+				draw();
+				if (!reducedMotion.matches) frame = requestAnimationFrame(animate);
+			};
+			const resizeObserver = new ResizeObserver(update);
+			const intersectionObserver = new IntersectionObserver(([entry]) => {
+				visible = entry.isIntersecting;
+				update();
+			});
+			const contextLost = (event: Event) => {
+				event.preventDefault();
+				stop();
+				program = null;
+				buffer = null;
+			};
+			const contextRestored = () => {
+				initialize();
+				update();
+			};
+
+			initialize();
+			resizeObserver.observe(this);
+			intersectionObserver.observe(this);
+			document.addEventListener("visibilitychange", update);
+			reducedMotion.addEventListener("change", update);
+			canvas.addEventListener("webglcontextlost", contextLost);
+			canvas.addEventListener("webglcontextrestored", contextRestored);
+
+			this.cleanup = () => {
+				stop();
+				resizeObserver.disconnect();
+				intersectionObserver.disconnect();
+				document.removeEventListener("visibilitychange", update);
+				reducedMotion.removeEventListener("change", update);
+				canvas.removeEventListener("webglcontextlost", contextLost);
+				canvas.removeEventListener("webglcontextrestored", contextRestored);
+				if (buffer) gl.deleteBuffer(buffer);
+				if (program) gl.deleteProgram(program);
+			};
+		}
+
+		disconnectedCallback() {
+			this.cleanup?.();
+			this.cleanup = undefined;
+		}
+	}
+
+	if (!customElements.get("shader-animation")) {
+		customElements.define("shader-animation", ShaderAnimation);
+	}
+</script>
